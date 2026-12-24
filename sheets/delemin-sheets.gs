@@ -9,7 +9,7 @@
  * properties (not visible to other editors) and is sent only to https://delemin.com. Each company costs one API call per six hours (2 credits with Pro and Team);
  * a look-up by name one more (5 credits). DELEMIN_FELT keeps its answers one hour, so a new owner, chief executive or
  * round shows when you open or recalculate the spreadsheet after the nightly load. Documentation: https://delemin.com/developers/docs/excel
- * Version 1.2.0 – delemin.tech_ ApS.
+ * Version 1.2.1 – delemin.tech_ ApS.
  */
 
 var DELEMIN_API = "https://delemin.com/api/v1";
@@ -20,6 +20,7 @@ var DELEMIN_OAUTH = "delemin.oauth";        // {access, refresh, expires} in you
 var DELEMIN_OAUTH_CLIENT = "delemin.oauthClient"; // {id, redirect}: this script's own registration (made on first sign-in)
 var DELEMIN_TTL = 21600; // seconds the figures are kept (six hours, the longest Apps Script allows)
 var DELEMIN_FELT_TTL = 3600; // seconds DELEMIN_FELT keeps an answer (one hour – owners, management and rounds change)
+var DELEMIN_RANGE_SECONDS = 20; // a formula over a range asks for no more companies after this (Google stops it after 30)
 
 var DELEMIN_FIELDS = {
   revenue: ["Omsætning", "Nettoomsætning", "Revenue", "Turnover", "Sales"],
@@ -56,6 +57,22 @@ var DELEMIN_FIELDS = {
   cf_operating: ["Pengestrømme fra driftsaktivitet", "Pengestrøm fra drift", "Driftens pengestrømme", "Cash flow from operating activities", "Operating cash flow", "CFO"],
   cf_investing: ["Pengestrømme fra investeringsaktivitet", "Pengestrøm fra investering", "Investeringernes pengestrømme", "Cash flow from investing activities", "Investing cash flow", "CFI"],
   cf_financing: ["Pengestrømme fra finansieringsaktivitet", "Pengestrøm fra finansiering", "Finansieringens pengestrømme", "Cash flow from financing activities", "Financing cash flow", "CFF"],
+  investments_group: ["Kapitalandele i dattervirksomheder", "Kapitalandele i tilknyttede virksomheder", "Investments in subsidiaries", "Investments in group enterprises"],
+  investments_associates: ["Kapitalandele i associerede virksomheder", "Investments in associates"],
+  goodwill: ["Goodwill", "Goodwill"],
+  income_group: ["Indtægter af kapitalandele i dattervirksomheder", "Indtægter af kapitalandele i tilknyttede virksomheder", "Income from investments in subsidiaries", "Income from group enterprises"],
+  income_associates: ["Indtægter af kapitalandele i associerede virksomheder", "Income from investments in associates", "Income from associates"],
+  income_group_associates: ["Indtægter af kapitalandele i dattervirksomheder og associerede virksomheder", "Income from investments in subsidiaries and associates"],
+  gain_disposal_investments: ["Avance ved salg af kapitalandele", "Gevinst ved salg af kapitalandele", "Gain on disposal of investments"],
+  acquisitions_paid: ["Køb af virksomheder", "Betaling for overtagne virksomheder", "Acquisitions of companies", "Cash paid for acquisitions"],
+  disposals_received: ["Salg af virksomheder", "Modtaget ved salg af virksomheder", "Disposals of companies", "Cash received from disposals"],
+  acquisition_cost: ["Købesum for overtagne virksomheder", "Købesum ved opkøb", "Acquisition consideration", "Consideration for acquisitions"],
+  acquisition_goodwill: ["Goodwill ved årets opkøb", "Goodwill on acquisitions", "Goodwill arising on acquisitions"],
+  acquisition_net_assets: ["Overtagne nettoaktiver", "Net assets acquired", "Identifiable net assets acquired"],
+  additions_investments_group: ["Tilgang af kapitalandele i dattervirksomheder", "Additions to investments in subsidiaries"],
+  additions_investments_associates: ["Tilgang af kapitalandele i associerede virksomheder", "Additions to investments in associates"],
+  disposals_investments_group: ["Afgang af kapitalandele i dattervirksomheder", "Disposals of investments in subsidiaries"],
+  disposals_investments_associates: ["Afgang af kapitalandele i associerede virksomheder", "Disposals of investments in associates"],
   loans: ["Udlån", "Loans"],
   deposits: ["Indlån", "Deposits"],
   impairments: ["Nedskrivninger på udlån", "Loan impairments", "Impairments"],
@@ -104,7 +121,7 @@ function onOpen() {
     .addSeparator()
     .addItem("Angiv API-nøgle / Set API key", "deleminSetKey")
     .addItem("Fjern API-nøgle / Remove API key", "deleminRemoveKey")
-    .addItem("Hent tallene igen / Fetch again", "deleminClearCache")
+    .addItem("Hent tallene igen / Fetch again", "deleminFetchAgain")
     .addToUi();
 }
 
@@ -115,9 +132,13 @@ function onOpen() {
 
 function deleminRedirect_() { return "https://script.google.com/macros/d/" + ScriptApp.getScriptId() + "/usercallback"; }
 
+/** The registration as it was kept: {id, redirect}, or null. A cell may read it, but not ask Google for the script's address. */
+function deleminSaved_() {
+  try { return JSON.parse(PropertiesService.getUserProperties().getProperty(DELEMIN_OAUTH_CLIENT) || "null"); } catch (e) { return null; }
+}
+
 function deleminClient_() {
-  var props = PropertiesService.getUserProperties(), redirect = deleminRedirect_(), saved = null;
-  try { saved = JSON.parse(props.getProperty(DELEMIN_OAUTH_CLIENT) || "null"); } catch (e) { saved = null; }
+  var props = PropertiesService.getUserProperties(), redirect = deleminRedirect_(), saved = deleminSaved_();
   if (saved && saved.id && saved.redirect === redirect) return saved.id;
   var res = UrlFetchApp.fetch(DELEMIN_BASE + "/api/public/oauth/register", { method: "post", contentType: "application/json", muteHttpExceptions: true,
     payload: JSON.stringify({ client_name: "delemin for Google Sheets", client_uri: "https://delemin.com/developers/docs/excel", redirect_uris: [redirect],
@@ -169,10 +190,10 @@ function deleminAuthCallback(request) {
   return page("Forbundet. Luk fanen, og gå tilbage til regnearket.", "Connected. Close this tab and return to the spreadsheet.");
 }
 
-/** POST to the token endpoint; keeps and returns the new pair, or null. */
+/** POST to the token endpoint; keeps and returns the new pair, or {failed: status} (0 = no connection). */
 function deleminToken_(params) {
-  var res = UrlFetchApp.fetch(DELEMIN_BASE + "/api/public/oauth/token", { method: "post", payload: params, muteHttpExceptions: true });
-  var body = null;
+  var res, body = null;
+  try { res = UrlFetchApp.fetch(DELEMIN_BASE + "/api/public/oauth/token", { method: "post", payload: params, muteHttpExceptions: true }); } catch (e) { return { failed: 0 }; }   // no connection
   try { body = JSON.parse(res.getContentText()); } catch (e) { body = null; }
   if (res.getResponseCode() !== 200 || !body || !body.access_token || !body.refresh_token) return { failed: res.getResponseCode() };
   var t = { access: body.access_token, refresh: body.refresh_token, expires: Date.now() + (Number(body.expires_in) > 0 ? Number(body.expires_in) : 3600) * 1000 };
@@ -184,19 +205,29 @@ function deleminTokens_() {
   try { return JSON.parse(PropertiesService.getUserProperties().getProperty(DELEMIN_OAUTH) || "null"); } catch (e) { return null; }
 }
 
-/** The signed-in reader's access token, renewed when it has under a minute left; null when not signed in. Many cells
- *  recalculate at once, so the renewal runs under the user lock and re-reads the pair first – a refresh token is used once. */
-function deleminAccess_() {
-  var t = deleminTokens_();
+/** Keeps the pair; false when Google lets this run keep nothing. In a cell, everybody the spreadsheet is shared with uses the owner's
+ *  sign-in and cannot change it, and a renewal that is not kept would end the connection: the old token is refused the next time. */
+function deleminKeep_(t) {
+  t.mark = Utilities.getUuid();
+  try { PropertiesService.getUserProperties().setProperty(DELEMIN_OAUTH, JSON.stringify(t)); } catch (e) { return false; }
+  return (deleminTokens_() || {}).mark === t.mark;
+}
+
+/** The signed-in reader's access token, renewed when it has under a minute left (or when asked for afresh); null when not signed in. Many
+ *  cells recalculate at once, so the renewal runs under the user lock and re-reads the pair first – a refresh token is used once. */
+function deleminAccess_(afresh) {
+  var t = deleminTokens_(), had = t && t.access;
   if (!t || !t.refresh) return null;
-  if (t.access && t.expires - Date.now() > 60000) return t.access;
+  if (!afresh && t.access && t.expires - Date.now() > 60000) return t.access;
   var lock = LockService.getUserLock();
   if (!lock.tryLock(20000)) throw new Error(deleminMsg_("delemin er optaget. Genberegn om lidt.", "delemin is busy. Recalculate shortly."));
   try {
     t = deleminTokens_();
     if (!t || !t.refresh) return null;
-    if (t.access && t.expires - Date.now() > 60000) return t.access;
-    var next = deleminToken_({ grant_type: "refresh_token", refresh_token: t.refresh, client_id: deleminClient_(), resource: DELEMIN_BASE + "/api/v1" });
+    if (t.access && t.expires - Date.now() > 60000 && !(afresh && t.access === had)) return t.access;
+    if (!deleminKeep_(t)) throw deleminErr_("owner");
+    var saved = deleminSaved_();
+    var next = deleminToken_({ grant_type: "refresh_token", refresh_token: t.refresh, client_id: saved && saved.id ? saved.id : deleminClient_(), resource: DELEMIN_BASE + "/api/v1" });
     if (next && next.access) return next.access;
     if (next && (next.failed === 400 || next.failed === 401)) {
       PropertiesService.getUserProperties().deleteProperty(DELEMIN_OAUTH);
@@ -208,9 +239,8 @@ function deleminAccess_() {
 
 /** Sign out: the grant is revoked at delemin and the tokens are forgotten here. */
 function deleminSignOut() {
-  var t = deleminTokens_(), props = PropertiesService.getUserProperties(), saved = null;
-  try { saved = JSON.parse(props.getProperty(DELEMIN_OAUTH_CLIENT) || "null"); } catch (e) { saved = null; }
-  props.deleteProperty(DELEMIN_OAUTH);
+  var t = deleminTokens_(), saved = deleminSaved_();
+  PropertiesService.getUserProperties().deleteProperty(DELEMIN_OAUTH);
   if (t && t.refresh) {
     try { UrlFetchApp.fetch(DELEMIN_BASE + "/api/public/oauth/revoke", { method: "post", payload: { token: t.refresh, client_id: saved && saved.id ? saved.id : "" }, muteHttpExceptions: true }); } catch (e) { /* offline: the grant ends in 30 days */ }
   }
@@ -234,6 +264,12 @@ function deleminClearCache() {
   props.setProperty("delemin.cacheGen", String(Date.now()));
 }
 
+/** From the menu: forgets the figures and renews the sign-in, so the people the spreadsheet is shared with can fetch for another hour. */
+function deleminFetchAgain() {
+  deleminClearCache();
+  deleminAccess_(true);
+}
+
 /**
  * A figure from the accounts of a Danish company, from delemin.
  * @param {string|number} selskab CVR number (8 digits) or name, or a range of them.
@@ -245,13 +281,11 @@ function deleminClearCache() {
 function DELEMIN(selskab, felt, aar) {
   var field = deleminField_(felt), spec = deleminYear_(aar);
   if (Array.isArray(selskab)) {
-    var flat = [];
-    selskab.forEach(function (row) { row.forEach(function (c) { if (c !== "" && c !== null) flat.push(c); }); });
-    deleminPrefetch_(flat);
+    var record = deleminRange_(selskab);
     return selskab.map(function (row) {
       return row.map(function (c) {
         if (c === "" || c === null) return "";
-        try { return deleminFigure_(deleminRecord_(c), field, spec); } catch (e) { return "#N/A " + e.message; }
+        try { return deleminFigure_(record(c), field, spec); } catch (e) { return "#N/A " + e.message; }
       });
     });
   }
@@ -268,13 +302,14 @@ function DELEMIN(selskab, felt, aar) {
  * @customfunction
  */
 function DELEMIN_SERIE(selskab, felt, fra, til) {
-  var field = deleminField_(felt), list = deleminByYear_(deleminRecord_(selskab).statements);
+  var field = deleminField_(felt), rec = deleminRecord_(selskab), list = deleminByYear_(rec.statements);
   if (!list.length) throw new Error(deleminMsg_("delemin har ingen regnskaber for selskabet.", "delemin has no statements for the company."));
   var newest = deleminEnd_(list[list.length - 1]);
   var to = til === "" || til === null || til === undefined ? newest : deleminYearOf_(list, deleminYear_(til));
   var from = fra === "" || fra === null || fra === undefined ? to - 4 : deleminYearOf_(list, deleminYear_(fra));
   if (from > to) { var t = from; from = to; to = t; }
   if (to - from > 39) throw new Error(deleminMsg_("Højst 40 år i én serie.", "At most 40 years in one series."));
+  if (rec.truncated && to < deleminEnd_(list[0])) throw deleminFreeRows_(deleminEnd_(list[0]));
   var out = [], kind = null;
   // top_line: the whole row in the kind of the latest year in the range that reports one
   if (field === "top_line" || field === "top_line_kind") {
@@ -367,12 +402,17 @@ function deleminYear_(raw) {
   throw new Error(deleminMsg_("Ugyldigt år »" + raw + "«.", "Invalid year “" + raw + "”."));
 }
 function deleminCompany_(raw) {
+  if (Array.isArray(raw)) {
+    if (raw.length === 1 && raw[0].length === 1) return deleminCompany_(raw[0][0]);
+    throw new Error(deleminMsg_("Angiv ét selskab – kun DELEMIN tager et område med flere.", "State one company – only DELEMIN takes a range of them."));
+  }
   if (raw === null || raw === undefined || raw === "" || raw === 0) throw new Error(deleminMsg_("Angiv et selskab – CVR-nummer eller navn.", "State a company – CVR number or name."));
   var s = String(raw).trim(), digits = s.replace(/^dk[\s-]*/i, "").replace(/[\s.-]/g, "");
   if (/^\d+$/.test(digits)) {
     if (digits.length === 8 && Number(digits) >= 10000000) return { cvr: Number(digits) };
     throw new Error(deleminMsg_("»" + s + "« er ikke et CVR-nummer på 8 cifre.", "“" + s + "” is not an 8-digit CVR number."));
   }
+  if (s.length < 2 || s.length > 100) throw new Error(deleminMsg_("Et selskabsnavn er på 2–100 tegn.", "A company name has 2–100 characters."));
   return { name: s };
 }
 function deleminCache_() { return CacheService.getUserCache(); }
@@ -382,62 +422,149 @@ function deleminKey_() {
   if (access) return access;
   var props = PropertiesService.getUserProperties();
   var key = props.getProperty(DELEMIN_KEY);
-  if (!key) throw new Error(deleminMsg_("Ikke forbundet. Vælg delemin → Log ind med delemin (eller Angiv API-nøgle).", "Not connected. Choose delemin → Sign in with delemin (or Set API key)."));
+  if (!key) throw new Error(deleminMsg_("Ikke forbundet. Vælg delemin → Log ind med delemin (eller Angiv API-nøgle). I et delt regneark er det ejeren, der skal gøre det.", "Not connected. Choose delemin → Sign in with delemin (or Set API key). In a shared spreadsheet, the owner does it."));
   return key;
 }
-function deleminRequest_(path) {
-  return { url: DELEMIN_API + path, headers: { Authorization: "Bearer " + deleminKey_() }, muteHttpExceptions: true };
+// deleminAPI's error codes and the script's own, in Danish and English.
+var DELEMIN_ERRORS = {
+  not_found: ["Intet selskab med det CVR-nummer.", "No company with that CVR number."],
+  invalid_key: ["API-nøglen er ugyldig eller tilbagekaldt.", "The API key is invalid or has been revoked."],
+  signed_out: ["Du er logget ud af delemin. Vælg delemin → Log ind med delemin.", "You have been signed out of delemin. Choose delemin → Sign in with delemin."],
+  owner: ["Regnearket er delt, og ejerens forbindelse til delemin skal fornyes. Ejeren skal gøre det: Vælg delemin → Hent tallene igen.", "The spreadsheet is shared, and its owner's connection to delemin must be renewed. The owner does it: Choose delemin → Fetch again."],
+  rate_limited: ["For mange kald i minuttet. Genberegn om lidt.", "Too many calls this minute. Recalculate shortly."],
+  quota_exceeded: ["Månedens kvote er brugt. Den nulstilles den 1.", "This month's quota is used up. It resets on the 1st."],
+  daily_quota_exceeded: ["Dagens 100 gratis kald er brugt. Tælleren nulstilles ved midnat.", "Today's 100 free calls are used up. The count resets at midnight."],
+  pool_empty: ["Kontoens kreditter er brugt for denne måned. Køb flere under Forbrug.", "The account's credits are used up for this month. Buy more under Usage."],
+  cap_reached: ["Kontoens loft for købte kreditter er nået.", "The account's cap on bought credits has been reached."],
+  trial_cap: ["Prøveperiodens kreditter er brugt. Vælg et abonnement på delemin.com.", "The trial's credits are used up. Choose a plan at delemin.com."],
+  sandbox: ["En testnøgle (dlm_test_…) svarer kun om selskaberne i demo-datasættet. Log ind med delemin, eller brug en almindelig API-nøgle.", "A test key (dlm_test_…) answers only about the companies in the demo data set. Sign in with delemin, or use a regular API key."],
+  network: ["Ingen forbindelse til delemin. Genberegn om lidt.", "No connection to delemin. Recalculate shortly."],
+  time: ["Google giver en formel 30 sekunder. Genberegn for at hente resten.", "Google gives a formula 30 seconds. Recalculate to fetch the rest."],
+  upstream: ["delemin svarede ikke som ventet. Prøv igen om lidt.", "delemin did not respond as expected. Try again shortly."]
+};
+function deleminErr_(code, status) {
+  var pair = DELEMIN_ERRORS[/^sandbox/.test(code) ? "sandbox" : code] || DELEMIN_ERRORS.upstream;
+  var e = new Error(deleminMsg_(pair[0], pair[1]));
+  e.code = code;
+  e.status = status;
+  return e;
+}
+/** UrlFetchApp's own error: one that names the address is a lost connection; the others (a permission, Google's daily limit) say it themselves. */
+function deleminFetchErr_(e) { return /delemin\.com/.test(e.message) ? deleminErr_("network") : e; }
+
+function deleminRequest_(path, key) {
+  return { url: DELEMIN_API + path, headers: { Authorization: "Bearer " + (key || deleminKey_()) }, muteHttpExceptions: true };
 }
 function deleminParse_(res) {
-  var body = null;
+  var body = null, status = res.getResponseCode();
   try { body = JSON.parse(res.getContentText()); } catch (e) { /* not JSON */ }
-  if (res.getResponseCode() === 200 && body && body.data !== undefined) return body;
-  var msg = body && body.error && body.error.message ? body.error.message : "HTTP " + res.getResponseCode();
-  var err = new Error("delemin: " + msg);
-  err.status = res.getResponseCode();
-  throw err;
+  if (status === 200 && body && body.data !== undefined) return body;
+  var code = body && body.error && body.error.code ? body.error.code : "upstream";
+  if (status === 401) {
+    var t = deleminTokens_();   // a refused sign-in is renewed at the next call – and forgotten if delemin refuses that too
+    if (t && t.refresh) { t.expires = 0; code = deleminKeep_(t) ? "signed_out" : "owner"; }
+  }
+  throw deleminErr_(code, status);
 }
-function deleminGet_(path) { return deleminParse_(UrlFetchApp.fetch(DELEMIN_API + path, deleminRequest_(path))); }
-function deleminResolve_(company) {
-  if (company.cvr) return company.cvr;
-  var c = deleminCache_(), k = deleminGen_() + ":q:" + deleminNorm_(company.name), hit = c.get(k);
-  if (hit) return Number(hit);
-  var body = deleminGet_("/companies?q=" + encodeURIComponent(company.name) + "&limit=5");
+function deleminGet_(path) {
+  var req = deleminRequest_(path), res;
+  try { res = UrlFetchApp.fetch(req.url, req); } catch (e) { throw deleminFetchErr_(e); }
+  return deleminParse_(res);
+}
+
+// The name as it is written, in lower case and with single spaces: »Kvist+ ApS« and »Kvist ApS« can be two companies.
+function deleminNameKey_(name) { return deleminGen_() + ":q:" + name.toLowerCase().replace(/\s+/g, " "); }
+function deleminSearch_(name) { return "/companies?q=" + encodeURIComponent(name) + "&limit=5"; }
+/** The best match of a search, kept six hours; »0« = nobody has the name, kept one hour. */
+function deleminKeepName_(name, body) {
   var results = (body.data && body.data.results) || [];
   if (!results.length && body.data && body.data.base_form) results = body.data.base_form.results || [];
-  if (!results.length) throw new Error(deleminMsg_("Intet selskab fundet for »" + company.name + "«.", "No company found for “" + company.name + "”."));
-  c.put(k, String(results[0].cvr), DELEMIN_TTL);
-  return Number(results[0].cvr);
+  var best = results.length ? String(results[0].cvr) : "0";
+  deleminCache_().put(deleminNameKey_(name), best, best === "0" ? DELEMIN_FELT_TTL : DELEMIN_TTL);
+  return best;
 }
-function deleminRecordFrom_(cvr, body) {
-  return { cvr: cvr, statements: (body.data && body.data.statements) || [], truncated: !!(body.meta && body.meta.truncated) };
+function deleminHit_(name, best) {
+  if (best === "0") throw new Error(deleminMsg_("Intet selskab fundet for »" + name + "«.", "No company found for “" + name + "”."));
+  return Number(best);
 }
-function deleminRecord_(raw) {
-  var cvr = deleminResolve_(deleminCompany_(raw));
-  var c = deleminCache_(), k = deleminGen_() + ":fin:" + cvr, hit = c.get(k);
-  if (hit) return JSON.parse(hit);
-  var rec;
-  try { rec = deleminRecordFrom_(cvr, deleminGet_("/companies/" + cvr + "/financials")); }
-  catch (e) { if (e.status === 404) throw new Error(deleminMsg_("delemin har ingen regnskaber for selskabet.", "delemin has no statements for the company.")); throw e; }
-  try { c.put(k, JSON.stringify(rec), DELEMIN_TTL); } catch (e) { /* over 100 KB: not cached */ }
+function deleminResolve_(company) {
+  if (company.cvr) return company.cvr;
+  return deleminHit_(company.name, deleminCache_().get(deleminNameKey_(company.name)) || deleminKeepName_(company.name, deleminGet_(deleminSearch_(company.name))));
+}
+function deleminRecordKey_(cvr) { return deleminGen_() + ":fin:" + cvr; }
+/** The company's statements from read() (deleminAPI's answer), kept six hours; a company without any is kept one hour as an empty list. */
+function deleminKeepRecord_(cvr, read) {
+  var rec, ttl = DELEMIN_TTL;
+  try {
+    var body = read();
+    rec = { cvr: cvr, statements: (body.data && body.data.statements) || [], truncated: !!(body.meta && body.meta.truncated) };
+  } catch (e) {
+    if (e.code !== "not_found") throw e;
+    rec = { cvr: cvr, statements: [], truncated: false };
+  }
+  if (!rec.statements.length) ttl = DELEMIN_FELT_TTL;
+  try { deleminCache_().put(deleminRecordKey_(cvr), JSON.stringify(rec), ttl); } catch (e) { /* over 100 KB: not cached */ }
   return rec;
 }
-/** One call per company for a whole range, in parallel (UrlFetchApp.fetchAll). */
-function deleminPrefetch_(companies) {
-  var c = deleminCache_(), gen = deleminGen_(), todo = [], seen = {};
-  companies.forEach(function (raw) {
-    try {
-      var cvr = deleminResolve_(deleminCompany_(raw));
-      if (!seen[cvr] && !c.get(gen + ":fin:" + cvr)) { seen[cvr] = true; todo.push(cvr); }
-    } catch (e) { /* reported per cell */ }
-  });
-  for (var i = 0; i < todo.length; i += 10) {
-    var batch = todo.slice(i, i + 10);
-    var res = UrlFetchApp.fetchAll(batch.map(function (cvr) { return deleminRequest_("/companies/" + cvr + "/financials"); }));
-    res.forEach(function (r, j) {
-      try { c.put(gen + ":fin:" + batch[j], JSON.stringify(deleminRecordFrom_(batch[j], deleminParse_(r))), DELEMIN_TTL); } catch (e) { /* reported per cell */ }
-    });
+function deleminRecord_(raw) {
+  var cvr = deleminResolve_(deleminCompany_(raw)), hit = deleminCache_().get(deleminRecordKey_(cvr));
+  return hit ? JSON.parse(hit) : deleminKeepRecord_(cvr, function () { return deleminGet_("/companies/" + cvr + "/financials"); });
+}
+/**
+ * A range of companies: one search per name and one call per company, ten at a time (UrlFetchApp.fetchAll) – once, whatever
+ * the answer is. Returns what a cell reads: its company's record, or the error the company was answered with. When the key, the
+ * credits or a limit says no, nothing more is asked for; after DELEMIN_RANGE_SECONDS neither, because Google stops a formula
+ * after 30 seconds and would show none of the figures – those fetched are kept, and the next recalculation takes the rest.
+ */
+function deleminRange_(rows) {
+  var until = Date.now() + DELEMIN_RANGE_SECONDS * 1000, key = null, stop = null, cache = deleminCache_();
+  var known = {};   // cache key → {v: value} or {err: error}
+  function ask(items) {   // items: [{k: cache key, path, keep: read → value}]
+    for (var i = 0; i < items.length; i += 10) {
+      var batch = items.slice(i, i + 10), res = null;
+      if (!stop && Date.now() > until) stop = deleminErr_("time");
+      if (!stop) {
+        key = key || deleminKey_();   // not connected: the whole formula says so
+        try { res = UrlFetchApp.fetchAll(batch.map(function (x) { return deleminRequest_(x.path, key); })); } catch (e) { stop = deleminFetchErr_(e); }
+      }
+      batch.forEach(function (x, j) {
+        try {
+          if (!res) throw stop;
+          known[x.k] = { v: x.keep(function () { return deleminParse_(res[j]); }) };
+        } catch (e) {
+          known[x.k] = { err: e };
+          if (e.status === 401 || e.status === 402 || e.status === 429) stop = e;
+        }
+      });
+    }
   }
+  function each(what) {
+    var items = [];
+    rows.forEach(function (row) {
+      row.forEach(function (c) {
+        var item = null;
+        if (c === "" || c === null) return;
+        try { item = what(deleminCompany_(c)); } catch (e) { /* the cell says it */ }
+        if (!item || known[item.k]) return;
+        var hit = cache.get(item.k);
+        known[item.k] = { v: hit ? item.read(hit) : null };
+        if (!hit) items.push(item);
+      });
+    });
+    ask(items);
+  }
+  function take(k) { if (known[k].err) throw known[k].err; return known[k].v; }
+  function cvrOf(company) { return company.cvr || deleminHit_(company.name, take(deleminNameKey_(company.name))); }
+  each(function (company) {
+    return company.cvr ? null : { k: deleminNameKey_(company.name), path: deleminSearch_(company.name), read: String,
+      keep: function (read) { return deleminKeepName_(company.name, read()); } };
+  });
+  each(function (company) {
+    var cvr = cvrOf(company);
+    return { k: deleminRecordKey_(cvr), path: "/companies/" + cvr + "/financials", read: JSON.parse,
+      keep: function (read) { return deleminKeepRecord_(cvr, read); } };
+  });
+  return function (raw) { return take(deleminRecordKey_(cvrOf(deleminCompany_(raw)))); };
 }
 function deleminEnd_(st) { return st && typeof st.period_end === "string" ? Number(st.period_end.slice(0, 4)) : null; }
 function deleminByYear_(statements) {
@@ -453,7 +580,15 @@ function deleminRatio_(a, b) { return a !== null && b !== null && b !== 0 ? a / 
 // n30: a figure's kind (revenue, else gross profit); growth only between two figures of the same kind
 function deleminKind_(st) { return deleminItem_(st, "revenue") !== null ? "revenue" : deleminItem_(st, "gross_profit") !== null ? "gross_profit" : null; }
 function deleminTop_(st, kind) { var k = kind || deleminKind_(st); return k ? deleminItem_(st, k) : null; }
-function deleminGrowth_(st, prev, k) { var a = deleminItem_(st, k), b = deleminItem_(prev, k); return a !== null && b !== null && b > 0 ? a / b - 1 : null; }
+// growth only between two years that can be set against each other: the same currency and kind of accounts, 11–13 months in both, one after the other
+function deleminDays_(from, to) { var a = Date.parse(from || ""), b = Date.parse(to || ""); return isNaN(a) || isNaN(b) ? null : Math.round((b - a) / 86400000); }
+function deleminFullYear_(st) { var d = deleminDays_(st.period_start, st.period_end); return d === null || (d >= 333 && d <= 396); }
+function deleminComparable_(st, prev) {
+  var apart = deleminDays_(prev.period_end, st.period_end);
+  return String(st.currency || "DKK").toUpperCase() === String(prev.currency || "DKK").toUpperCase() && !(st.scope && prev.scope && st.scope !== prev.scope)
+    && deleminFullYear_(st) && deleminFullYear_(prev) && (apart === null || Math.abs(apart / 365.25 - 1) <= 0.3);
+}
+function deleminGrowth_(st, prev, k) { var a = deleminItem_(st, k), b = deleminItem_(prev, k); return a !== null && b !== null && b > 0 && deleminComparable_(st, prev) ? a / b - 1 : null; }
 function deleminEbitda_(st) {
   if (st && st.ebitda !== undefined && st.ebitda !== null) return deleminNum_(st.ebitda);
   var e = deleminItem_(st, "ebit"), d = deleminItem_(st, "depreciation");
@@ -487,13 +622,13 @@ function deleminValue_(key, st, prev, kind) {
     default: return deleminItem_(st, key);
   }
 }
+function deleminFreeRows_(first) { return new Error(deleminMsg_("Gratis-nøgler giver de nyeste 10 regnskabsår (fra " + first + "). Ældre år kræver Pro eller Team.", "Free keys return the newest 10 financial years (from " + first + "). Older years require Pro or Team.")); }
 function deleminFigure_(rec, key, spec) {
   var list = deleminByYear_(rec.statements);
   if (!list.length) throw new Error(deleminMsg_("delemin har ingen regnskaber for selskabet.", "delemin has no statements for the company."));
   var newest = deleminEnd_(list[list.length - 1]);
   var first = deleminEnd_(list[0]);
-  if (rec.truncated && (spec.year !== undefined ? spec.year < first : spec.latest > list.length - 1))
-    throw new Error(deleminMsg_("Gratis-nøgler giver de nyeste 10 regnskabsår (fra " + first + "). Ældre år kræver Pro eller Team.", "Free keys return the newest 10 financial years (from " + first + "). Older years require Pro or Team."));
+  if (rec.truncated && (spec.year !== undefined ? spec.year < first : spec.latest > list.length - 1)) throw deleminFreeRows_(first);
   var i = -1;
   if (spec.year !== undefined) { for (var k = 0; k < list.length; k++) if (deleminEnd_(list[k]) === spec.year) i = k; }
   else i = list.length - 1 - spec.latest;
@@ -535,8 +670,7 @@ function deleminFeltGet_(path, statements) {
   var data;
   try { data = deleminGet_(path).data; }
   catch (e) {
-    if (e.status === 404 && statements) throw new Error(deleminMsg_("delemin har ingen regnskaber for selskabet.", "delemin has no statements for the company."));
-    if (e.status === 404) throw new Error(deleminMsg_("Intet selskab fundet.", "No company found."));
+    if (e.code === "not_found" && statements) throw new Error(deleminMsg_("delemin har ingen regnskaber for selskabet.", "delemin has no statements for the company."));
     throw e;
   }
   try { c.put(k, JSON.stringify(data), DELEMIN_FELT_TTL); } catch (e) { /* over 100 KB: not cached */ }
@@ -584,7 +718,7 @@ function deleminFeltValue_(key, data, day) {
   var label = DELEMIN_FELT_FIELDS[key][2][0], labelEn = deleminFeltEn_(key);
   var none = function () { return new Error(deleminMsg_(label + ": intet registreret i CVR.", labelEn + ": nothing registered in CVR.")); };
   var missing = function () { return new Error(deleminMsg_(label + " findes ikke for selskabet.", labelEn + " is not available for the company.")); };
-  var paid = function () { return new Error(deleminMsg_(label + " for dette år kræver Pro eller Team.", labelEn + " for this year requires Pro or Team.")); };
+  var paid = function () { return new Error(deleminMsg_(label + (day ? " for dette år" : "") + " kræver Pro eller Team.", labelEn + (day ? " for this year" : "") + " requires Pro or Team.")); };
   if (data && data.locked === true) throw paid();
   if (key === "valuation" || key === "round_date") {
     var rounds = (data && Array.isArray(data.rounds) ? data.rounds : []).filter(function (r) { return r && deleminNum_(r.post) !== null && typeof r.to === "string"; });

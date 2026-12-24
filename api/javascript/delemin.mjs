@@ -1,6 +1,6 @@
 // A minimal deleminAPI client for Node 18+ and the browser. MIT licence.
 //   import { delemin } from "./delemin.mjs";
-//   const company = await delemin("/companies/24256790");
+//   const company = await delemin("/companies/59388517");
 const BASE = "https://delemin.com/api/v1";
 
 export async function delemin(path, params = {}, key = globalThis.process?.env?.DELEMIN_KEY) {
@@ -11,6 +11,8 @@ export async function delemin(path, params = {}, key = globalThis.process?.env?.
   return res.json();
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// run as a script (node delemin.mjs) – in a browser there is no process, and the module only exports
+const script = globalThis.process?.argv?.[1];
+if (script && import.meta.url === (await import("node:url")).pathToFileURL(script).href) {
   console.log(JSON.stringify(await delemin("/lookup", { q: "Copenhagen Atomics" }), null, 2));
 }

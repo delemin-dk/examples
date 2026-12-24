@@ -17,12 +17,26 @@ Settings → Connectors → Add custom connector → URL `https://delemin.com/mc
 
 Settings → Apps → Create → MCP server URL `https://delemin.com/mcp`, authentication OAuth.
 
-## Cursor and VS Code
+## Cursor
+
+`~/.cursor/mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "delemin": { "url": "https://delemin.com/mcp" }
+  }
+}
+```
+
+## VS Code
+
+`.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "delemin": { "type": "http", "url": "https://delemin.com/mcp" }
   }
 }
 ```

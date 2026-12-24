@@ -2,7 +2,7 @@
 
     from delemin import Delemin
     d = Delemin()                      # reads DELEMIN_KEY from the environment
-    print(d.get("/companies/24256790"))
+    print(d.get("/companies/59388517"))
     print(d.get("/lookup", q="Copenhagen Atomics"))
 """
 import json
@@ -27,5 +27,5 @@ class Delemin:
 
 if __name__ == "__main__":
     d = Delemin()
-    company = d.get("/companies/24256790")
+    company = d.get("/companies/59388517")
     print(json.dumps(company, ensure_ascii=False, indent=2)[:2000])

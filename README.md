@@ -35,7 +35,7 @@ This repository holds small, copy-ready examples. The data and the service itsel
 
 ```bash
 export DELEMIN_KEY=dlm_…
-curl -H "Authorization: Bearer $DELEMIN_KEY" https://delemin.com/api/v1/companies/24256790
+curl -H "Authorization: Bearer $DELEMIN_KEY" https://delemin.com/api/v1/companies/59388517
 ```
 
 Amounts are in DKK. Gross profit is the default top line, because most small Danish companies do not disclose revenue.
