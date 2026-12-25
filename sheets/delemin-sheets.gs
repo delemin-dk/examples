@@ -6,10 +6,15 @@
  * e.g. =DELEMIN(A2:A50; "EBIT"; 2024).
  *
  * The sign-in (an access token for one hour and a refresh token, renewed by itself) or the key is kept in your own user
- * properties (not visible to other editors) and is sent only to https://delemin.com. Each company costs one API call per six hours (2 credits with Pro and Team);
+ * properties and is sent only to https://delemin.com. Whoever may EDIT the spreadsheet may also change this script:
+ *   DA: Del kun arket med redigeringsadgang til folk, du stoler på: de kan ændre scriptet og dermed bruge din adgang. Andre giver du »Kan se«.
+ *   EN: Share the spreadsheet with edit access only with people you trust: they can change the script and so use your access. Give others view access only.
+ *   SV: Dela bara kalkylarket med redigeringsåtkomst med personer du litar på: de kan ändra skriptet och därmed använda din åtkomst. Andra ger du »Kan visa«.
+ *   NO: Del regnearket med redigeringstilgang bare med folk du stoler på: de kan endre skriptet og dermed bruke tilgangen din. Andre gir du «Kan se».
+ * Each company costs one API call per six hours (2 credits with Pro and Team);
  * a look-up by name one more (5 credits). DELEMIN_FELT keeps its answers one hour, so a new owner, chief executive or
  * round shows when you open or recalculate the spreadsheet after the nightly load. Documentation: https://delemin.com/developers/docs/excel
- * Version 1.2.1 – delemin.tech_ ApS.
+ * Version 1.2.2 – delemin.tech_ ApS.
  */
 
 var DELEMIN_API = "https://delemin.com/api/v1";
@@ -96,6 +101,12 @@ var DELEMIN_FIELDS = {
   period_end: ["Periodeslut", "Regnskabsår slut", "Balancedag", "Period end", "Balance sheet date"],
   currency: ["Valuta", "Currency"]
 };
+/** what stands at the end of the year (the closing rate); everything else is earned, paid or invested over it (the year's average) */
+var DELEMIN_STANDING = { noncurrent_assets: 1, current_assets: 1, cash: 1, total_assets: 1, share_capital: 1, equity: 1, provisions: 1, longterm_liabilities: 1, shortterm_liabilities: 1,
+  intangible_assets: 1, property_plant_equipment: 1, financial_noncurrent_assets: 1, inventories: 1, receivables: 1, trade_receivables: 1, securities: 1, prepayments: 1,
+  trade_payables: 1, payables_group: 1, investments_group: 1, investments_associates: 1, goodwill: 1, loans: 1, deposits: 1, insurance_provisions: 1 };
+/** the fields »… i kroner« says nothing about */
+var DELEMIN_NO_MONEY = { employees: 1, solvency: 1, gross_margin: 1, ebitda_margin: 1, ebit_margin: 1, net_margin: 1, current_ratio: 1, payout_ratio: 1, top_line_kind: 1, period_start: 1, period_end: 1, currency: 1 };
 
 // DELEMIN_FELT: [operation, year rule ("statement", "date" or null), names] – each read from an existing deleminAPI
 // operation (get_valuation, get_company_people, get_company_register, get_credit_score, get_financials), as in Excel.
@@ -312,7 +323,7 @@ function DELEMIN_SERIE(selskab, felt, fra, til) {
   if (rec.truncated && to < deleminEnd_(list[0])) throw deleminFreeRows_(deleminEnd_(list[0]));
   var out = [], kind = null;
   // top_line: the whole row in the kind of the latest year in the range that reports one
-  if (field === "top_line" || field === "top_line_kind") {
+  if (field === "top_line" || field === "top_line_dkk" || field === "top_line_kind") {
     for (var j = list.length - 1; j >= 0 && !kind; j--) { var ey = deleminEnd_(list[j]); if (ey >= from && ey <= to) kind = deleminKind_(list[j]); }
   }
   for (var y = from; y <= to; y++) {
@@ -380,7 +391,15 @@ function deleminNorm_(s) {
 function deleminLoose_(n) { return n.replace(/aa/g, "a").replace(/ae/g, "a").replace(/oe/g, "o"); }
 function deleminField_(raw) {
   if (raw === null || raw === undefined || String(raw).trim() === "") throw new Error(deleminMsg_("Angiv et felt, fx \"EBIT\".", "State a field, for example \"EBIT\"."));
-  var n = deleminNorm_(raw), keys = Object.keys(DELEMIN_FIELDS);
+  var n = deleminNorm_(raw), key = deleminKeyOf_(n);
+  if (key) return key;
+  // »Omsætning i kroner«, "Revenue in DKK", revenue_dkk: an amount or a growth in kroner, whatever the accounts are in
+  var m = /^(.+?)(?:ikroner|ikronor|ikr|inkroner|indkk|dkk)$/.exec(n), own = m && deleminKeyOf_(m[1]);
+  if (own && !DELEMIN_NO_MONEY[own]) return own + "_dkk";
+  throw new Error(deleminMsg_("Ukendt felt »" + raw + "«.", "Unknown field “" + raw + "”."));
+}
+function deleminKeyOf_(n) {
+  var keys = Object.keys(DELEMIN_FIELDS);
   for (var pass = 0; pass < 2; pass++) {
     for (var i = 0; i < keys.length; i++) {
       var names = [keys[i]].concat(DELEMIN_FIELDS[keys[i]]);
@@ -390,7 +409,7 @@ function deleminField_(raw) {
       }
     }
   }
-  throw new Error(deleminMsg_("Ukendt felt »" + raw + "«.", "Unknown field “" + raw + "”."));
+  return null;
 }
 function deleminYear_(raw) {
   if (raw === null || raw === undefined || raw === "") return { latest: 0 };
@@ -594,7 +613,23 @@ function deleminEbitda_(st) {
   var e = deleminItem_(st, "ebit"), d = deleminItem_(st, "depreciation");
   return e !== null && d !== null ? e + Math.abs(d) : null;
 }
+/** The statement in whole kroner by the rates deleminAPI gives with it, as the company page works them out: the year's average for the result, the
+ *  closing rate for the balance sheet. It keeps the currency it was filed in, so growth never runs from one currency to another. null = no rate. */
+function deleminKroner_(st) {
+  if (!st || String(st.currency || "DKK").toUpperCase() === "DKK") return st;
+  var flow = deleminNum_(st.dkk_rate_average), stock = deleminNum_(st.dkk_rate_closing), items = {}, ebitda = deleminNum_(st.ebitda);
+  if (flow === null || stock === null) return null;
+  Object.keys(st.items || {}).forEach(function (k) {
+    var v = deleminItem_(st, k);
+    items[k] = v === null || k === "employees" ? v : Math.round(v * (DELEMIN_STANDING[k] ? stock : flow));
+  });
+  return { period_start: st.period_start, period_end: st.period_end, currency: st.currency, scope: st.scope, items: items, ebitda: ebitda === null ? null : Math.round(ebitda * flow) };
+}
 function deleminValue_(key, st, prev, kind) {
+  if (/_dkk$/.test(key)) {
+    st = deleminKroner_(st); prev = deleminKroner_(prev); key = key.slice(0, -4);
+    if (!st) return null;
+  }
   switch (key) {
     case "ebitda": return deleminEbitda_(st);
     case "top_line": return deleminTop_(st, kind);
@@ -634,6 +669,7 @@ function deleminFigure_(rec, key, spec) {
   else i = list.length - 1 - spec.latest;
   if (i < 0 || i >= list.length) throw new Error(deleminMsg_("Intet regnskab for " + (spec.year !== undefined ? spec.year : -spec.latest) + ". delemin har " + deleminEnd_(list[0]) + "–" + newest + ".", "No statement for " + (spec.year !== undefined ? spec.year : -spec.latest) + ". delemin has " + deleminEnd_(list[0]) + "–" + newest + "."));
   var v = deleminValue_(key, list[i], i > 0 ? list[i - 1] : null);
+  if (v === null && /_dkk$/.test(key) && !deleminKroner_(list[i])) throw new Error(deleminMsg_("Danmarks Nationalbank har ingen kurs for " + list[i].currency + ", som regnskabet er i.", "Danmarks Nationalbank has no rate for " + list[i].currency + ", the currency of the accounts."));
   if (v === null) throw new Error(deleminMsg_("Feltet er ikke oplyst i regnskabet for " + deleminEnd_(list[i]) + ".", "The field is not reported in the statement for " + deleminEnd_(list[i]) + "."));
   return v;
 }
